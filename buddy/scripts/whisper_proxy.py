@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""
+Whisper proxy for Claude Buddy voice memos.
+
+Run this on your Mac when you want to sync voice memos:
+
+    python3 buddy/scripts/whisper_proxy.py
+
+The Cardputer POSTs raw WAV files over HTTP to this proxy (no TLS, so
+it fits in the device's 64 KB Python heap). This script relays them to
+OpenAI Whisper over HTTPS and returns the plain-text transcription.
+
+Your Mac and the Cardputer must be on the same WiFi network.
+Set PROXY_URL in voice_memo.py to http://<your-mac-ip>:8765
+"""
+
+import http.server
+import json
+import os
+import socket
+import sys
+import urllib.error
+import urllib.request
+
+OPENAI_KEY = os.environ.get("OPENAI_KEY", "")
+PORT = int(os.environ.get("PORT", "8765"))
+BOUNDARY = "----CardputerProxy"
+
+
+def local_ip():
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("8.8.8.8", 80))
+        return s.getsockname()[0]
+    except Exception:
+        return "127.0.0.1"
+    finally:
+        s.close()
+
+
+def transcribe(wav_bytes: bytes) -> str:
+    prefix = (
+        "--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n"
+        "Content-Type: audio/wav\r\n\r\n"
+    ).format(b=BOUNDARY).encode()
+    suffix = (
+        "\r\n--{b}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n"
+        "whisper-1\r\n--{b}--\r\n"
+    ).format(b=BOUNDARY).encode()
+    body = prefix + wav_bytes + suffix
+    req = urllib.request.Request(
+        "https://api.openai.com/v1/audio/transcriptions",
+        data=body,
+        headers={
+            "Authorization": "Bearer " + OPENAI_KEY,
+            "Content-Type": "multipart/form-data; boundary=" + BOUNDARY,
+        },
+    )
+    with urllib.request.urlopen(req, timeout=90) as resp:
+        result = json.loads(resp.read())
+    return result.get("text", "").strip()
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        print(" ", fmt % args)
+
+    def do_POST(self):
+        if self.path != "/transcribe":
+            self.send_response(404)
+            self.end_headers()
+            return
+
+        length = int(self.headers.get("Content-Length", 0))
+        if length == 0:
+            self.send_response(400)
+            self.end_headers()
+            self.wfile.write(b"Missing Content-Length")
+            return
+
+        print(f"  receiving {length} bytes...")
+        wav_bytes = self.rfile.read(length)
+        print(f"  sending to Whisper...")
+        try:
+            text = transcribe(wav_bytes)
+            print(f"  transcribed: {text[:80]}")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(text.encode())
+        except urllib.error.HTTPError as e:
+            body = e.read()
+            print(f"  Whisper error {e.code}: {body[:200]}")
+            self.send_response(502)
+            self.end_headers()
+            self.wfile.write(f"Whisper {e.code}: {body[:100]}".encode())
+        except Exception as e:
+            print(f"  error: {e}")
+            self.send_response(500)
+            self.end_headers()
+            self.wfile.write(str(e).encode())
+
+
+if __name__ == "__main__":
+    if not OPENAI_KEY:
+        print("Set OPENAI_KEY environment variable first:")
+        print("  export OPENAI_KEY=sk-...")
+        sys.exit(1)
+
+    ip = local_ip()
+    print(f"Whisper proxy listening on 0.0.0.0:{PORT}")
+    print(f"Local IP: {ip}")
+    print(f"Set in voice_memo.py:  PROXY_URL = \"http://<your-server-ip>:{PORT}\"")
+    sys.stdout.flush()
+    http.server.HTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
