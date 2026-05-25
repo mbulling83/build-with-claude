@@ -9,8 +9,14 @@ The Cardputer POSTs raw WAV bytes to POST /transcribe; this script
 relays them to OpenAI Whisper over HTTPS and returns plain-text transcription.
 
 Environment variables:
-  OPENAI_KEY   OpenAI API key (required)
-  PORT         Port to listen on (default 8765)
+  OPENAI_KEY    OpenAI API key (required)
+  PORT          Port to listen on (default 8765)
+  MEMOS_URL     Base URL of Memos server (optional; e.g. https://memos.mwh-b.com)
+  MEMOS_TOKEN   Memos bearer token (optional; required if MEMOS_URL is set)
+  MEMOS_PREFIX  String prepended to each memo content (default "[voice] ")
+
+If MEMOS_URL and MEMOS_TOKEN are set, the proxy posts the transcription to
+Memos after Whisper returns, so the device only does one HTTP round trip.
 """
 
 import http.server
@@ -21,9 +27,12 @@ import sys
 import urllib.error
 import urllib.request
 
-OPENAI_KEY = os.environ.get("OPENAI_KEY", "")
-PORT       = int(os.environ.get("PORT", "8765"))
-BOUNDARY   = "----CardputerProxy"
+OPENAI_KEY   = os.environ.get("OPENAI_KEY", "")
+PORT         = int(os.environ.get("PORT", "8765"))
+MEMOS_URL    = os.environ.get("MEMOS_URL", "").rstrip("/")
+MEMOS_TOKEN  = os.environ.get("MEMOS_TOKEN", "")
+MEMOS_PREFIX = os.environ.get("MEMOS_PREFIX", "[voice] ")
+BOUNDARY     = "----CardputerProxy"
 
 
 def local_ip():
@@ -60,6 +69,20 @@ def transcribe(wav_bytes: bytes) -> str:
     return result.get("text", "").strip()
 
 
+def post_memo(text: str) -> None:
+    body = json.dumps({"content": MEMOS_PREFIX + text, "visibility": "PRIVATE"}).encode()
+    req = urllib.request.Request(
+        MEMOS_URL + "/api/v1/memos",
+        data=body,
+        headers={
+            "Authorization": "Bearer " + MEMOS_TOKEN,
+            "Content-Type": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        resp.read()
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         print(" ", fmt % args)
@@ -87,8 +110,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
             text = transcribe(wav_bytes)
             print(f"  transcribed: {text[:80]}")
             sys.stdout.flush()
+
+            memo_status = "skipped"
+            if text and MEMOS_URL and MEMOS_TOKEN:
+                try:
+                    post_memo(text)
+                    memo_status = "posted"
+                except Exception as e:
+                    memo_status = f"failed: {e}"
+                print(f"  memo: {memo_status}")
+                sys.stdout.flush()
+
             self.send_response(200)
             self.send_header("Content-Type", "text/plain")
+            self.send_header("X-Memo-Status", memo_status)
             self.end_headers()
             self.wfile.write(text.encode())
         except urllib.error.HTTPError as e:
