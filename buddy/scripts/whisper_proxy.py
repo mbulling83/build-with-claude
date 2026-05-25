@@ -17,9 +17,15 @@ Environment variables:
   MEMOS_PREFIX  String prepended to each memo content (default "[voice] ")
   WHISPER_LANG  ISO language hint for Whisper, e.g. en (optional)
   WHISPER_PROMPT  Short prompt to bias transcription (optional)
+  OPENROUTER_API_KEY  OpenRouter key for post-transcription tidy (optional)
+  OPENROUTER_MODEL    OpenRouter model id, e.g. google/gemini-2.5-flash-lite (optional)
 
 If MEMOS_URL and MEMOS_TOKEN are set, the proxy posts the transcription to
 Memos after Whisper returns, so the device only does one HTTP round trip.
+
+If OPENROUTER_API_KEY and OPENROUTER_MODEL are set, the raw Whisper text is
+passed through OpenRouter (e.g. google/gemini-2.5-flash-lite) to remove
+fillers and light punctuation fixes before Memos / the device response.
 """
 
 import http.server
@@ -38,7 +44,17 @@ MEMOS_TOKEN  = os.environ.get("MEMOS_TOKEN", "")
 MEMOS_PREFIX = os.environ.get("MEMOS_PREFIX", "[voice] ")
 WHISPER_LANG = os.environ.get("WHISPER_LANG", "").strip()
 WHISPER_PROMPT = os.environ.get("WHISPER_PROMPT", "").strip()
+OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
+OPENROUTER_MODEL = os.environ.get("OPENROUTER_MODEL", "").strip()
 BOUNDARY     = "----CardputerProxy"
+
+_TIDY_SYSTEM = (
+    "You clean up voice-memo transcripts. Remove filler words (um, uh, er, "
+    "hm, like when used as filler), false starts, and repeated stutters. "
+    "Fix light punctuation and capitalization. Do not summarize, add facts, "
+    "translate, or change meaning. Output only the cleaned transcript with no "
+    "preamble or quotes."
+)
 
 
 def local_ip():
@@ -91,6 +107,43 @@ def transcribe(wav_bytes: bytes) -> str:
     with urllib.request.urlopen(req, timeout=90) as resp:
         result = json.loads(resp.read())
     return result.get("text", "").strip()
+
+
+def tidy_transcription(raw: str) -> str:
+    """Polish Whisper output via OpenRouter chat (optional)."""
+    if not OPENROUTER_API_KEY or not OPENROUTER_MODEL:
+        return raw
+    text = raw.strip()
+    if not text:
+        return raw
+
+    max_tokens = min(4096, max(256, len(text) * 2))
+    body = json.dumps(
+        {
+            "model": OPENROUTER_MODEL,
+            "messages": [
+                {"role": "system", "content": _TIDY_SYSTEM},
+                {"role": "user", "content": text},
+            ],
+            "temperature": 0.2,
+            "max_tokens": max_tokens,
+        }
+    ).encode()
+    req = urllib.request.Request(
+        "https://openrouter.ai/api/v1/chat/completions",
+        data=body,
+        headers={
+            "Authorization": "Bearer " + OPENROUTER_API_KEY,
+            "Content-Type": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        result = json.loads(resp.read())
+    choices = result.get("choices") or []
+    if not choices:
+        return raw
+    content = (choices[0].get("message") or {}).get("content", "").strip()
+    return content if content else raw
 
 
 def _client_api_key(handler) -> str:
@@ -153,9 +206,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
         print(f"  sending to Whisper...")
         sys.stdout.flush()
         try:
-            text = transcribe(wav_bytes)
-            print(f"  transcribed: {text[:80]}")
+            raw_text = transcribe(wav_bytes)
+            print(f"  transcribed: {raw_text[:80]}")
             sys.stdout.flush()
+
+            text = raw_text
+            tidy_status = "skipped"
+            if raw_text and OPENROUTER_API_KEY and OPENROUTER_MODEL:
+                print(f"  tidying via {OPENROUTER_MODEL}...")
+                sys.stdout.flush()
+                try:
+                    text = tidy_transcription(raw_text)
+                    tidy_status = "ok"
+                    print(f"  tidied: {text[:80]}")
+                except Exception as e:
+                    tidy_status = f"failed: {e}"
+                    text = raw_text
+                    print(f"  tidy {tidy_status}; using raw transcript")
+                sys.stdout.flush()
 
             memo_status = "skipped"
             if text and MEMOS_URL and MEMOS_TOKEN:
@@ -170,6 +238,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/plain")
             self.send_header("X-Memo-Status", memo_status)
+            self.send_header("X-Tidy-Status", tidy_status)
             self.end_headers()
             self.wfile.write(text.encode())
         except urllib.error.HTTPError as e:
@@ -198,5 +267,9 @@ if __name__ == "__main__":
     ip = local_ip()
     print(f"Whisper proxy listening on 0.0.0.0:{PORT}")
     print(f"Set PROXY_URL = \"http://w.mwh-b.com\" in voice_memo.py")
+    if OPENROUTER_API_KEY and OPENROUTER_MODEL:
+        print(f"Transcript tidy: OpenRouter {OPENROUTER_MODEL}")
+    elif OPENROUTER_API_KEY or OPENROUTER_MODEL:
+        print("Transcript tidy: disabled (set both OPENROUTER_API_KEY and OPENROUTER_MODEL)")
     sys.stdout.flush()
     http.server.HTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
