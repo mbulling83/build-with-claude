@@ -2,16 +2,15 @@
 """
 Whisper proxy for Claude Buddy voice memos.
 
-Run this on your Mac when you want to sync voice memos:
+Deploy on Dokploy at w.mwh-b.com (HTTP) and set in voice_memo.py:
+    PROXY_URL = "http://w.mwh-b.com"
 
-    python3 buddy/scripts/whisper_proxy.py
+The Cardputer POSTs raw WAV bytes to POST /transcribe; this script
+relays them to OpenAI Whisper over HTTPS and returns plain-text transcription.
 
-The Cardputer POSTs raw WAV files over HTTP to this proxy (no TLS, so
-it fits in the device's 64 KB Python heap). This script relays them to
-OpenAI Whisper over HTTPS and returns the plain-text transcription.
-
-Your Mac and the Cardputer must be on the same WiFi network.
-Set PROXY_URL in voice_memo.py to http://<your-mac-ip>:8765
+Environment variables:
+  OPENAI_KEY   OpenAI API key (required)
+  PORT         Port to listen on (default 8765)
 """
 
 import http.server
@@ -23,8 +22,8 @@ import urllib.error
 import urllib.request
 
 OPENAI_KEY = os.environ.get("OPENAI_KEY", "")
-PORT = int(os.environ.get("PORT", "8765"))
-BOUNDARY = "----CardputerProxy"
+PORT       = int(os.environ.get("PORT", "8765"))
+BOUNDARY   = "----CardputerProxy"
 
 
 def local_ip():
@@ -64,6 +63,7 @@ def transcribe(wav_bytes: bytes) -> str:
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         print(" ", fmt % args)
+        sys.stdout.flush()
 
     def do_POST(self):
         if self.path != "/transcribe":
@@ -79,11 +79,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
 
         print(f"  receiving {length} bytes...")
+        sys.stdout.flush()
         wav_bytes = self.rfile.read(length)
         print(f"  sending to Whisper...")
+        sys.stdout.flush()
         try:
             text = transcribe(wav_bytes)
             print(f"  transcribed: {text[:80]}")
+            sys.stdout.flush()
             self.send_response(200)
             self.send_header("Content-Type", "text/plain")
             self.end_headers()
@@ -109,7 +112,6 @@ if __name__ == "__main__":
 
     ip = local_ip()
     print(f"Whisper proxy listening on 0.0.0.0:{PORT}")
-    print(f"Local IP: {ip}")
-    print(f"Set in voice_memo.py:  PROXY_URL = \"http://<your-server-ip>:{PORT}\"")
+    print(f"Set PROXY_URL = \"http://w.mwh-b.com\" in voice_memo.py")
     sys.stdout.flush()
     http.server.HTTPServer(("0.0.0.0", PORT), Handler).serve_forever()

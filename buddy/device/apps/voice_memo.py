@@ -32,7 +32,7 @@ MEMOS_URL   = "https://memos.mwh-b.com"
 MEMOS_TOKEN = "eyJhbGciOiJIUzI1NiIsImtpZCI6InYxIiwidHlwIjoiSldUIn0.eyJuYW1lIjoibWFya2IiLCJpc3MiOiJtZW1vcyIsInN1YiI6IjEiLCJhdWQiOlsidXNlci5hY2Nlc3MtdG9rZW4iXSwiaWF0IjoxNzc5MTg4OTAyfQ.gWmJmeKh37djW43k7WWzV_PjdQuUj__zjxJl8yzMMRI"
 MEMOS_PATH  = "/api/v1/memos"
 # Whisper proxy — set this to http://<your-server-ip>:8765 after deploying on Dokploy
-PROXY_URL   = ""
+PROXY_URL   = "http://w.mwh-b.com"
 SAMPLE_RATE = 8000        # Hz — lower rate fits in MicroPython heap; Whisper still handles it
 MAX_SECONDS = 120         # max recording length (chunk-to-SD has no RAM limit)
 MEMO_DIR    = "/sd/voice_memos"    # overridden to /flash at runtime if no SD card
