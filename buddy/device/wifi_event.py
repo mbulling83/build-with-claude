@@ -23,9 +23,23 @@ is deterministic regardless of that.
 
 # --- EVENT WIFI ---------------------------------------------------------
 # Public broadcast at the venue. Replace for use elsewhere.
+# These are the fallback credentials used when no saved creds exist.
 SSID = "cardputer"
 PASSWORD = "cardconnect"
 # -----------------------------------------------------------------------
+
+_CREDS_PATH = "/flash/wifi_creds.json"
+
+
+def _load_saved_creds():
+    """Return (ssid, password) from the saved creds file, or None."""
+    import json
+    try:
+        with open(_CREDS_PATH) as f:
+            data = json.load(f)
+        return data.get("ssid"), data.get("password")
+    except Exception:
+        return None, None
 
 # How long to wait for an IP before giving up. The venue network is
 # 2.4 GHz; on a fresh boot the WLAN chip needs a few seconds to scan
@@ -35,7 +49,10 @@ CONNECT_TIMEOUT_MS = 8000
 
 
 def connect(timeout_ms=CONNECT_TIMEOUT_MS):
-    """Try to connect to the event WiFi. Returns a status dict.
+    """Try to connect to WiFi. Returns a status dict.
+
+    Uses saved credentials from wifi_connect if available, otherwise
+    falls back to the hardcoded event network credentials.
 
     On success:
       {"ok": True, "ssid": <str>, "ip": <str>, "rssi": <int|None>,
@@ -51,6 +68,10 @@ def connect(timeout_ms=CONNECT_TIMEOUT_MS):
     import network
     import time
 
+    saved_ssid, saved_password = _load_saved_creds()
+    ssid     = saved_ssid     if saved_ssid     else SSID
+    password = saved_password if saved_password is not None else PASSWORD
+
     sta = network.WLAN(network.STA_IF)
     if not sta.active():
         sta.active(True)
@@ -59,7 +80,7 @@ def connect(timeout_ms=CONNECT_TIMEOUT_MS):
         info = sta.ifconfig()
         return {
             "ok": True,
-            "ssid": SSID,
+            "ssid": ssid,
             "ip": info[0],
             "rssi": _safe_rssi(sta),
             "elapsed_ms": 0,
@@ -67,11 +88,11 @@ def connect(timeout_ms=CONNECT_TIMEOUT_MS):
 
     t0 = time.ticks_ms()
     try:
-        sta.connect(SSID, PASSWORD)
+        sta.connect(ssid, password)
     except Exception as e:
         return {
             "ok": False,
-            "ssid": SSID,
+            "ssid": ssid,
             "err": "connect call failed: {}".format(e),
             "elapsed_ms": time.ticks_diff(time.ticks_ms(), t0),
         }
@@ -80,7 +101,7 @@ def connect(timeout_ms=CONNECT_TIMEOUT_MS):
         if time.ticks_diff(time.ticks_ms(), t0) > timeout_ms:
             return {
                 "ok": False,
-                "ssid": SSID,
+                "ssid": ssid,
                 "err": "no IP within {}ms".format(timeout_ms),
                 "elapsed_ms": time.ticks_diff(time.ticks_ms(), t0),
             }
@@ -89,7 +110,7 @@ def connect(timeout_ms=CONNECT_TIMEOUT_MS):
     info = sta.ifconfig()
     return {
         "ok": True,
-        "ssid": SSID,
+        "ssid": ssid,
         "ip": info[0],
         "rssi": _safe_rssi(sta),
         "elapsed_ms": time.ticks_diff(time.ticks_ms(), t0),

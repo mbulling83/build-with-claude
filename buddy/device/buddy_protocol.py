@@ -46,7 +46,7 @@ _UNPAIR_CONFIRM_TIMEOUT_MS = 30_000
 class BuddyProtocol:
     """Wire-format bridge between the BLE transport and app state."""
 
-    def __init__(self, state, ui, chars, ble, battery_reader, permission_pending=None):
+    def __init__(self, state, ui, chars, ble, battery_reader, permission_pending=None, on_turn=None):
         self.state = state
         self.ui = ui
         self.chars = chars
@@ -55,6 +55,8 @@ class BuddyProtocol:
         # Tracks the currently-displayed prompt so button handlers know
         # which id to answer. None means "nothing pending".
         self._pending = permission_pending or {"id": None, "tool": None, "hint": None}
+        # Optional callback for raw turn events: on_turn({"evt":"turn","role":...,"content":...})
+        self._on_turn = on_turn
         self._boot_ms = time.ticks_ms()
         # Unpair confirmation state. _unpair_pending_ms == 0 means
         # nothing pending; nonzero is the time.ticks_ms() when the
@@ -127,12 +129,11 @@ class BuddyProtocol:
         if "time" in msg and len(msg) == 1:
             return
 
-        # The desktop also streams raw chat events — {"evt":..,"role":..,
-        # "content":..} — forwarded from the active Claude session. These
-        # are interesting raw material for a future "show the latest
-        # assistant line on the buddy screen" feature, but we don't have
-        # UI for them yet. Recognize and drop so the log stays quiet.
+        # The desktop streams raw chat events — {"evt":..,"role":..,
+        # "content":..} — forwarded from the active Claude session.
         if "evt" in msg and "role" in msg:
+            if self._on_turn is not None:
+                self._on_turn(msg)
             return
 
         print("buddy_protocol: unclassified msg, keys:", list(msg.keys()))

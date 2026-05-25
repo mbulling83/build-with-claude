@@ -11,6 +11,7 @@ so the device only ever does one HTTP round trip per recording.
 import gc
 import os
 import struct
+import sys
 import time
 
 import M5
@@ -20,9 +21,29 @@ from hardware import MatrixKeyboard
 # ── Configuration ─────────────────────────────────────────────────────────────
 
 PROXY_URL   = "http://w.mwh-b.com"   # proxy holds Whisper + Memos credentials
-SAMPLE_RATE = 8000
+
+_flash = "/flash"
+if _flash not in sys.path:
+    sys.path.insert(0, _flash)
+
+try:
+    from voice_memo_secrets import PROXY_API_KEY
+except ImportError:
+    PROXY_API_KEY = ""
+# 16 kHz matches ES8311 + Whisper; fall back to 8 kHz if RAM is tight.
+PREFERRED_SAMPLE_RATE = 16000
+FALLBACK_SAMPLE_RATE = 8000
+SAMPLE_RATE = PREFERRED_SAMPLE_RATE
 MAX_SECONDS = 120
+
+# M5Unified mic_config_t (Pala uses codec in_gain ~45; magnification is 0–255).
+MIC_MAGNIFICATION = 44
+MIC_NOISE_FILTER = 0
+_MIN_FREE_FOR_16K = 48000
 MEMO_DIR    = "/sd/voice_memos"      # overridden to /flash if no SD card
+
+# Cardputer-Adv ES8311 shares I2S on GPIO 43 / 46 with the speaker path.
+_I2S_PINS = (43, 46)
 
 # ── SD SPI pins (Cardputer) ───────────────────────────────────────────────────
 
@@ -149,13 +170,16 @@ def _upload(wav_path):
     path = "/" + rest if rest else "/transcribe"
 
     wav_size = os.stat(wav_path)[6]
-    req = (
+    headers = (
         "POST {p} HTTP/1.1\r\n"
         "Host: {h}\r\n"
         "Content-Type: application/octet-stream\r\n"
         "Content-Length: {l}\r\n"
-        "Connection: close\r\n\r\n"
-    ).format(p=path, h=host, l=wav_size).encode()
+    ).format(p=path, h=host, l=wav_size)
+    if PROXY_API_KEY:
+        headers += "X-API-Key: {}\r\n".format(PROXY_API_KEY)
+    headers += "Connection: close\r\n\r\n"
+    req = headers.encode()
 
     gc.collect()
     addr = socket.getaddrinfo(host, port)[0][-1]
@@ -171,7 +195,6 @@ def _upload(wav_path):
                 if not n:
                     break
                 sock.write(memoryview(buf)[:n])
-        # Read just enough to get the status line — body is short text we don't need.
         head = b""
         while b"\r\n" not in head:
             d = sock.read(128)
@@ -187,6 +210,8 @@ def _upload(wav_path):
             pass
 
     status_line = head.split(b"\r\n", 1)[0].decode("utf-8", "replace")
+    if " 401 " in status_line:
+        raise RuntimeError("Unauthorized (API key)")
     if " 200 " not in status_line:
         raise RuntimeError(status_line[:60])
 
@@ -226,52 +251,174 @@ def _center_text(msg, color, row=0):
 
 # ── Record ────────────────────────────────────────────────────────────────────
 
-_CHUNK_SAMPLES = SAMPLE_RATE // 2   # 0.5 s per chunk = 8 KB at 8 kHz 16-bit
+_RECORD_BUF_BY_RATE = {
+    16000: (32768, 24576, 16384, 8192),
+    8000: (32768, 16384, 8192, 4096),
+}
+_MIN_SAVE_SECONDS = 1
+# Peak below this on a "full" chunk usually means broken IDF 5.5 mic (constant -8).
+_MIN_PEAK = 200
 
-def _record(kb):
-    """Record straight to a WAV on disk. Returns path on success, else None."""
-    _init_storage()
-    wifi_ok = _is_wifi()
+def _release_i2s_pins():
+    """Reset shared I2S GPIOs after speaker use (Cardputer issue #11)."""
+    for pin in _I2S_PINS:
+        try:
+            machine.Pin(pin, machine.Pin.IN).init(machine.Pin.IN)
+        except Exception:
+            pass
 
-    try:
-        chunk = bytearray(_CHUNK_SAMPLES * 2)
-    except MemoryError:
-        _LCD.fillScreen(_BLACK)
-        _draw_header(wifi_ok)
-        _center_text("Not enough RAM", _RED)
-        time.sleep_ms(2000)
-        return None
-
-    # Mute speaker — it shares the I2S bus with the mic.
+def _prepare_mic():
+    """Speaker off, release pins, then arm the mic once."""
     for fn in (lambda: M5.Speaker.setVolume(0), lambda: M5.Speaker.end()):
         try:
             fn()
         except Exception:
             pass
+    time.sleep_ms(50)
+    _release_i2s_pins()
+    time.sleep_ms(10)
+    M5.Mic.begin()
+    time.sleep_ms(150)
+    _configure_mic()
+
+def _choose_sample_rate():
+    gc.collect()
+    if gc.mem_free() >= _MIN_FREE_FOR_16K:
+        return PREFERRED_SAMPLE_RATE
+    return FALLBACK_SAMPLE_RATE
+
+def _configure_mic():
+    try:
+        M5.Mic.setSampleRate(SAMPLE_RATE)
+    except Exception:
+        pass
+    try:
+        M5.Mic.config(
+            sample_rate=SAMPLE_RATE,
+            stereo=False,
+            magnification=MIC_MAGNIFICATION,
+            noise_filter_level=MIC_NOISE_FILTER,
+        )
+    except TypeError:
+        try:
+            M5.Mic.config(
+                sample_rate=SAMPLE_RATE,
+                stereo=False,
+                magnification=MIC_MAGNIFICATION,
+            )
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+def _mic_record(buf):
+    """Start filling buf. Cardputer uses (buf, samples, rate[, stereo]); UIFlow docs use (buf, rate, stereo)."""
+    n = len(buf) // 2
+    for args in ((buf, n, SAMPLE_RATE, False), (buf, n, SAMPLE_RATE), (buf, SAMPLE_RATE, False)):
+        try:
+            return M5.Mic.record(*args)
+        except TypeError:
+            continue
+    return M5.Mic.record(buf, n, SAMPLE_RATE)
+
+def _pcm_peak(chunk, nbytes):
+    """Max abs sample in first ~512 frames (cheap sanity check)."""
+    peak = 0
+    limit = min(nbytes, 1024) // 2
+    for i in range(0, limit):
+        s = struct.unpack_from("<h", chunk, i * 2)[0]
+        if s < 0:
+            s = -s
+        if s > peak:
+            peak = s
+    return peak
+
+def _pcm_looks_broken(chunk, nbytes):
+    """IDF 5.5.1 on Cardputer-Adv often captures flat -8 samples (no real audio)."""
+    if nbytes < 64:
+        return False
+    s0 = struct.unpack_from("<h", chunk, 0)[0]
+    if _pcm_peak(chunk, nbytes) >= _MIN_PEAK:
+        return False
+    flat = 0
+    limit = min(nbytes, 512) // 2
+    for i in range(limit):
+        if struct.unpack_from("<h", chunk, i * 2)[0] == s0:
+            flat += 1
+    return flat >= limit - 2
+
+def _alloc_record_buffer(rate):
+    gc.collect()
+    gc.collect()
+    sizes = _RECORD_BUF_BY_RATE.get(rate, _RECORD_BUF_BY_RATE[FALLBACK_SAMPLE_RATE])
+    for nbytes in sizes:
+        try:
+            return bytearray(nbytes)
+        except MemoryError:
+            gc.collect()
+    return None
+
+def _ram_error_screen(wifi_ok):
+    _LCD.fillScreen(_BLACK)
+    _draw_header(wifi_ok)
+    _center_text("Not enough RAM", _RED)
+    gc.collect()
+    _center_text("{} KB free".format(gc.mem_free() // 1024), _YELLOW, 1)
+    time.sleep_ms(2000)
+
+def _fw_mic_broken_screen(wifi_ok):
+    _LCD.fillScreen(_BLACK)
+    _draw_header(wifi_ok)
+    _center_text("Mic capture silent", _RED)
+    _center_text("UIFlow needs IDF 5.4", _YELLOW, 1)
+    _center_text("build for Cardputer-Adv", _YELLOW, 2)
+    _center_text("(see m5stack/uiflow#97)", _GRAY_MID, 3)
+    time.sleep_ms(4500)
+
+def _record(kb):
+    global SAMPLE_RATE
+
+    _init_storage()
+    wifi_ok = _is_wifi()
+
+    SAMPLE_RATE = _choose_sample_rate()
+    buf = _alloc_record_buffer(SAMPLE_RATE)
+    if buf is None:
+        _ram_error_screen(wifi_ok)
+        return None
+
+    return _record_stream(kb, buf, wifi_ok)
+
+def _record_stream(kb, chunk, wifi_ok):
+    """MicStream-style: one Mic.begin, chain record() on chunk done — no end/begin between chunks."""
+    max_secs = MAX_SECONDS
 
     try:
-        M5.Mic.begin()
+        _prepare_mic()
     except Exception as e:
         _center_text("Mic error", _RED)
         _center_text(str(e)[:28], _YELLOW, 1)
         time.sleep_ms(2000)
         return None
 
-    path     = _next_name()
+    path = _next_name()
     start_ms = time.ticks_ms()
-    n_chunks = 0
-    discard  = False
+    data_bytes = 0
+    discard = False
+    saw_audio = False
 
     try:
         f = open(path, "wb")
     except Exception as e:
-        M5.Mic.end()
+        try:
+            M5.Mic.end()
+        except Exception:
+            pass
         _center_text("File open failed", _RED)
         _center_text(str(e)[:26], _YELLOW, 1)
         time.sleep_ms(2000)
         return None
 
-    # WAV header (sizes patched on close)
     brate = SAMPLE_RATE * 2
     f.write(b"RIFF"); f.write(struct.pack("<I", 0))
     f.write(b"WAVE"); f.write(b"fmt ")
@@ -279,13 +426,15 @@ def _record(kb):
     f.write(b"data"); f.write(struct.pack("<I", 0))
 
     try:
+        _mic_record(chunk)
+
         while True:
             elapsed = time.ticks_diff(time.ticks_ms(), start_ms) // 1000
+            if elapsed >= max_secs:
+                break
 
-            # M5.Mic.record() is a one-shot async DMA capture; the I2S driver
-            # must be re-armed via end()/begin() between calls or subsequent
-            # buffers come back silent (and Whisper hallucinates "you").
-            M5.Mic.record(chunk, _CHUNK_SAMPLES, SAMPLE_RATE)
+            chunk_start = time.ticks_ms()
+            chunk_full = False
 
             _LCD.fillRect(0, _CONTENT_Y, _W, _CONTENT_H, _BLACK)
             _set_font(); _LCD.setTextSize(1)
@@ -293,8 +442,13 @@ def _record(kb):
                 _LCD.setTextColor(_RED, _BLACK)
                 _LCD.drawString("* REC", 8, _CONTENT_Y + 14)
             _LCD.setTextColor(_CREAM, _BLACK)
-            t_str = "{}s / {}s".format(elapsed, MAX_SECONDS)
+            t_str = "{}s / {}s".format(elapsed, max_secs)
             _LCD.drawString(t_str, (_W - _LCD.textWidth(t_str)) // 2, _CONTENT_Y + 40)
+            _LCD.setTextColor(_GRAY_MID, _BLACK)
+            chunk_secs = (len(chunk) // 2) // SAMPLE_RATE
+            hint = "{}kHz {}KB~{}s".format(
+                SAMPLE_RATE // 1000, len(chunk) // 1024, chunk_secs)
+            _LCD.drawString(hint, (_W - _LCD.textWidth(hint)) // 2, _CONTENT_Y + 58)
             _draw_hints("ENTER stop   ESC discard")
 
             stop = False
@@ -307,37 +461,66 @@ def _record(kb):
                     stop = True; break
                 try:
                     if not M5.Mic.isRecording():
+                        chunk_full = True
                         break
                 except Exception:
+                    chunk_full = True
                     break
+                try:
+                    M5.update()
+                except Exception:
+                    pass
                 time.sleep_ms(30)
-
-            try:
-                M5.Mic.end()
-            except Exception:
-                pass
 
             if discard:
                 break
 
-            f.write(chunk)
-            n_chunks += 1
+            if stop and not chunk_full:
+                try:
+                    while M5.Mic.isRecording():
+                        time.sleep_ms(1)
+                except Exception:
+                    pass
+                chunk_full = True
 
-            if stop or elapsed >= MAX_SECONDS:
+            if chunk_full:
+                nbytes = len(chunk)
+            else:
+                chunk_ms = time.ticks_diff(time.ticks_ms(), chunk_start)
+                nbytes = (chunk_ms * SAMPLE_RATE * 2) // 1000
+                if nbytes > len(chunk):
+                    nbytes = len(chunk)
+                nbytes = (nbytes // 2) * 2
+            if nbytes <= 0:
+                nbytes = len(chunk)
+
+            peak = _pcm_peak(chunk, nbytes)
+            if peak >= _MIN_PEAK:
+                saw_audio = True
+            elif _pcm_looks_broken(chunk, nbytes) and not saw_audio:
+                discard = True
                 break
 
-            try:
-                M5.Mic.begin()
-            except Exception:
+            f.write(memoryview(chunk)[:nbytes])
+            data_bytes += nbytes
+
+            if stop:
+                break
+
+            if not _mic_record(chunk):
                 break
 
     finally:
+        try:
+            while M5.Mic.isRecording():
+                time.sleep_ms(1)
+        except Exception:
+            pass
         try:
             M5.Mic.end()
         except Exception:
             pass
         f.flush()
-        data_bytes = n_chunks * _CHUNK_SAMPLES * 2
         try:
             f.seek(4);  f.write(struct.pack("<I", data_bytes + 36))
             f.seek(40); f.write(struct.pack("<I", data_bytes))
@@ -347,11 +530,28 @@ def _record(kb):
 
     gc.collect()
 
-    if discard or n_chunks == 0:
+    if discard:
         try:
             os.remove(path)
         except Exception:
             pass
+        if not saw_audio:
+            _fw_mic_broken_screen(wifi_ok)
+        return None
+
+    if data_bytes < _MIN_SAVE_SECONDS * SAMPLE_RATE * 2:
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+        return None
+
+    if not saw_audio:
+        try:
+            os.remove(path)
+        except Exception:
+            pass
+        _fw_mic_broken_screen(wifi_ok)
         return None
 
     return path
@@ -359,7 +559,6 @@ def _record(kb):
 # ── Sync ──────────────────────────────────────────────────────────────────────
 
 def _sync():
-    """Upload every pending WAV. Returns (ok, fail)."""
     pending = _pending()
     total   = len(pending)
     ok = fail = 0
@@ -407,7 +606,6 @@ def run():
     time.sleep_ms(400)
 
     try:
-        # Auto-sync any leftover memos at launch.
         if _is_wifi() and _pending():
             _LCD.fillScreen(_BLACK)
             _draw_header(True)

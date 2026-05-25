@@ -506,7 +506,17 @@ def _wait_for_download_port(
             dl = _dl_port()
             if dl:
                 sys.stderr.write(f"  [download mode!] {_describe()}\n")
-                return dl
+                # Verify esptool can actually talk to the bootloader before
+                # declaring success. The USB descriptor can show 0x1001 while
+                # the serial side is still initialising; a cheap chip_id probe
+                # catches that race and lets us retry rather than failing mid-flash.
+                if _native_bootloader_responds(dl):
+                    return dl
+                sys.stderr.write(
+                    "  [not yet responding] bootloader USB up but serial not ready,"
+                    " waiting...\n"
+                )
+                sys.stderr.flush()
             current = _describe()
             if current != last_seen:
                 sys.stderr.write(f"  [reappeared] {current}\n")
@@ -517,8 +527,15 @@ def _wait_for_download_port(
         # Classify why this attempt failed and coach accordingly.
         final_state = _describe()
         if "USB JTAG/serial debug unit" in final_state or "0x1001" in final_state:
-            # Shouldn't reach here — phase 2 would have returned above.
-            return _dl_port()
+            # Reached here because _native_bootloader_responds failed even
+            # though USB showed 0x1001. The bootloader port is present but
+            # not answering — treat this attempt as a failure and retry.
+            sys.stderr.write(
+                "  Bootloader USB descriptor appeared but esptool could not\n"
+                "  connect. The chip may have exited download mode too quickly.\n"
+                "  Try the button dance again, holding BtnG0 a full second longer.\n"
+            )
+            continue
         if "M5Stack UiFlow" in final_state or "0x8120" in final_state:
             sys.stderr.write(
                 "  Device rebooted into UIFlow instead of download mode.\n"

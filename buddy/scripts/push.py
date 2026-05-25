@@ -52,6 +52,9 @@ DEFAULT_FILES = [
     "apps/claude_buddy.py",
     "apps/hello_cardputer.py",
     "apps/snake.py",
+    "apps/voice_memo.py",
+    "voice_memo_secrets.py",
+    "apps/wifi_connect.py",
 ]
 
 CHUNK_BYTES = 512  # source bytes per paste-mode write

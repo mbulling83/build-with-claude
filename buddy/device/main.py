@@ -178,7 +178,8 @@ def _connect_wifi_with_splash():
     title = "Connecting to WiFi"
     _LCD.drawString(title, (_W - _LCD.textWidth(title)) // 2, 40)
     _LCD.setTextColor(_GRAY_MID, _BLACK)
-    sub = "SSID: {}".format(_wifi.SSID)
+    saved_ssid, _ = _wifi._load_saved_creds()
+    sub = "SSID: {}".format(saved_ssid if saved_ssid else _wifi.SSID)
     _LCD.drawString(sub, (_W - _LCD.textWidth(sub)) // 2, 60)
     _LCD.drawString("(up to 8s)", (_W - _LCD.textWidth("(up to 8s)")) // 2, 78)
 
@@ -347,7 +348,7 @@ def _draw_chrome(apps, cursor, scroll_top=0):
     # Hint strip.
     _LCD.fillRect(0, _H - 18, _W, 18, _DARK)
     _LCD.setTextColor(_GRAY_MID, _DARK)
-    hint = "; . up/down   Enter launch"
+    hint = "W/S or ;/. up/down   Enter launch"
     _LCD.drawString(hint, (_W - _LCD.textWidth(hint)) // 2, _H - 14)
 
     # Paint the initial burst frame so the animation region isn't
@@ -485,10 +486,12 @@ def main():
     # so this shows up as "animation plays but keys never register" —
     # confusing, because the launcher looks healthy.
     #
-    # Empirically, 800 ms of pre-kb sleep is enough to let the matrix
-    # IC come fully online on a cold power-on. A freshly-instantiated
-    # MatrixKeyboard after that delay works correctly.
-    time.sleep_ms(800)
+    # Empirically, 800 ms of pre-kb sleep is enough on bare flash boot,
+    # but SD card mount during UIFlow's boot.py extends the boot sequence
+    # and can leave the matrix IC in a half-ready state. 1500 ms covers
+    # both cases. A freshly-instantiated MatrixKeyboard after that delay
+    # works correctly.
+    time.sleep_ms(1500)
     kb = MatrixKeyboard()
     # Additional 400 ms debounce of the key used to land here (Enter
     # from the previous app's reset chain, or the initial power-on

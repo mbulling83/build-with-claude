@@ -10,10 +10,13 @@ relays them to OpenAI Whisper over HTTPS and returns plain-text transcription.
 
 Environment variables:
   OPENAI_KEY    OpenAI API key (required)
+  API_KEY       Shared secret; Cardputer must send X-API-Key (required)
   PORT          Port to listen on (default 8765)
   MEMOS_URL     Base URL of Memos server (optional; e.g. https://memos.mwh-b.com)
   MEMOS_TOKEN   Memos bearer token (optional; required if MEMOS_URL is set)
   MEMOS_PREFIX  String prepended to each memo content (default "[voice] ")
+  WHISPER_LANG  ISO language hint for Whisper, e.g. en (optional)
+  WHISPER_PROMPT  Short prompt to bias transcription (optional)
 
 If MEMOS_URL and MEMOS_TOKEN are set, the proxy posts the transcription to
 Memos after Whisper returns, so the device only does one HTTP round trip.
@@ -28,10 +31,13 @@ import urllib.error
 import urllib.request
 
 OPENAI_KEY   = os.environ.get("OPENAI_KEY", "")
+API_KEY      = os.environ.get("API_KEY", "")
 PORT         = int(os.environ.get("PORT", "8765"))
 MEMOS_URL    = os.environ.get("MEMOS_URL", "").rstrip("/")
 MEMOS_TOKEN  = os.environ.get("MEMOS_TOKEN", "")
 MEMOS_PREFIX = os.environ.get("MEMOS_PREFIX", "[voice] ")
+WHISPER_LANG = os.environ.get("WHISPER_LANG", "").strip()
+WHISPER_PROMPT = os.environ.get("WHISPER_PROMPT", "").strip()
 BOUNDARY     = "----CardputerProxy"
 
 
@@ -47,15 +53,33 @@ def local_ip():
 
 
 def transcribe(wav_bytes: bytes) -> str:
-    prefix = (
-        "--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n"
-        "Content-Type: audio/wav\r\n\r\n"
-    ).format(b=BOUNDARY).encode()
-    suffix = (
-        "\r\n--{b}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n"
-        "whisper-1\r\n--{b}--\r\n"
-    ).format(b=BOUNDARY).encode()
-    body = prefix + wav_bytes + suffix
+    parts = [
+        (
+            "--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\n"
+            "Content-Type: audio/wav\r\n\r\n"
+        ).format(b=BOUNDARY).encode(),
+        wav_bytes,
+        (
+            "\r\n--{b}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n"
+            "whisper-1\r\n"
+        ).format(b=BOUNDARY).encode(),
+    ]
+    if WHISPER_LANG:
+        parts.append(
+            (
+                "--{b}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n"
+                "{lang}\r\n"
+            ).format(b=BOUNDARY, lang=WHISPER_LANG).encode()
+        )
+    if WHISPER_PROMPT:
+        parts.append(
+            (
+                "--{b}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\n"
+                "{prompt}\r\n"
+            ).format(b=BOUNDARY, prompt=WHISPER_PROMPT).encode()
+        )
+    parts.append("--{b}--\r\n".format(b=BOUNDARY).encode())
+    body = b"".join(parts)
     req = urllib.request.Request(
         "https://api.openai.com/v1/audio/transcriptions",
         data=body,
@@ -67,6 +91,22 @@ def transcribe(wav_bytes: bytes) -> str:
     with urllib.request.urlopen(req, timeout=90) as resp:
         result = json.loads(resp.read())
     return result.get("text", "").strip()
+
+
+def _client_api_key(handler) -> str:
+    key = handler.headers.get("X-API-Key", "").strip()
+    if key:
+        return key
+    auth = handler.headers.get("Authorization", "")
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return ""
+
+
+def _authorize(handler) -> bool:
+    if not API_KEY:
+        return True
+    return _client_api_key(handler) == API_KEY
 
 
 def post_memo(text: str) -> None:
@@ -92,6 +132,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path != "/transcribe":
             self.send_response(404)
             self.end_headers()
+            return
+
+        if not _authorize(self):
+            self.send_response(401)
+            self.end_headers()
+            self.wfile.write(b"Unauthorized")
             return
 
         length = int(self.headers.get("Content-Length", 0))
@@ -143,6 +189,10 @@ if __name__ == "__main__":
     if not OPENAI_KEY:
         print("Set OPENAI_KEY environment variable first:")
         print("  export OPENAI_KEY=sk-...")
+        sys.exit(1)
+    if not API_KEY:
+        print("Set API_KEY environment variable (Cardputer shared secret):")
+        print("  export API_KEY=...")
         sys.exit(1)
 
     ip = local_ip()
